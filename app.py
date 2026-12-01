@@ -300,83 +300,13 @@ def model_names(result) -> dict:
     return {}
 
 
-def keypoint_xyc(keypoints) -> np.ndarray:
-    data = keypoints.data.detach().cpu().numpy()
-    if data.ndim == 3:
-        data = data[0]
-    return data
-
-
-def visible_points(kps: np.ndarray, indices: list[int], min_conf: float = 0.35) -> list[np.ndarray]:
-    points = []
-    for index in indices:
-        if index < len(kps) and kps[index][2] >= min_conf:
-            points.append(kps[index])
-    return points
-
-
-def midpoint(points: list[np.ndarray]) -> np.ndarray | None:
-    if not points:
-        return None
-    return np.mean(np.array([[p[0], p[1]] for p in points]), axis=0)
-
-
-def torso_angle_from_vertical(shoulder_center: np.ndarray, hip_center: np.ndarray) -> float:
-    dx = abs(float(shoulder_center[0] - hip_center[0]))
-    dy = abs(float(shoulder_center[1] - hip_center[1]))
-    if dy < 1e-6:
-        return 90.0
-    return float(np.degrees(np.arctan(dx / dy)))
-
-
-def check_dangerous_pose(
-    keypoints,
-    frame_height: int,
-    bend_angle_threshold: float,
-    fall_angle_threshold: float,
-    fall_ratio_threshold: float,
-) -> tuple[bool, str, float]:
-    kps = keypoint_xyc(keypoints)
-    if len(kps) < 17:
-        return False, "正常姿态", 0.0
-
-    shoulders = visible_points(kps, [5, 6], 0.35)
-    hips = visible_points(kps, [11, 12], 0.35)
-    core_points = visible_points(kps, [5, 6, 11, 12], 0.35)
-    all_visible = visible_points(kps, list(range(17)), 0.30)
-    if len(core_points) < 3 or len(all_visible) < 5:
-        return False, "正常姿态", 0.0
-
-    shoulder_center = midpoint(shoulders)
-    hip_center = midpoint(hips)
-    if shoulder_center is None or hip_center is None:
-        return False, "正常姿态", 0.0
-
-    torso_angle = torso_angle_from_vertical(shoulder_center, hip_center)
-    xy = np.array([[p[0], p[1]] for p in all_visible])
-    width = float(np.max(xy[:, 0]) - np.min(xy[:, 0]))
-    height = float(np.max(xy[:, 1]) - np.min(xy[:, 1]))
-    ratio = width / max(height, 1.0)
-
-    nose = kps[0] if len(kps) > 0 and kps[0][2] >= 0.30 else None
-    ankle_points = visible_points(kps, [15, 16], 0.30)
-    knee_points = visible_points(kps, [13, 14], 0.30)
-    foot_center = midpoint(ankle_points or knee_points)
-
-    is_fallen = torso_angle >= fall_angle_threshold and ratio >= fall_ratio_threshold
-    if foot_center is not None and nose is not None:
-        vertical_span = abs(float(foot_center[1] - nose[1]))
-        is_fallen = is_fallen or (ratio >= fall_ratio_threshold and vertical_span < frame_height * 0.35)
-    if is_fallen:
-        return True, "疑似倒地/跌倒", torso_angle
-
-    is_bending = torso_angle >= bend_angle_threshold
-    if nose is not None:
-        is_bending = is_bending and (nose[1] >= shoulder_center[1] or shoulder_center[1] < frame_height * 0.35)
-    if is_bending:
-        return True, "危险俯身/临边探空", torso_angle
-
-    return False, "正常姿态", torso_angle
+from safety_engine.rules import (
+    check_dangerous_pose,
+    keypoint_xyc,
+    midpoint,
+    torso_angle_from_vertical,
+    visible_points,
+)
 
 
 def draw_pose_keypoints(frame_bgr: np.ndarray, keypoints, label: str, angle: float) -> None:
