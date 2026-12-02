@@ -1,12 +1,14 @@
 """Automated unit & dataset integrity tests for smart-site-safety."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from safety_engine.cli import _synthetic_pose, main as cli_main
+from safety_engine.alerts import AlertStore
+from safety_engine.cli import _synthetic_pose, inspect_pose_batch, main as cli_main
 from safety_engine.rules import (
     audit_yolo_dataset,
     check_dangerous_pose,
@@ -69,3 +71,45 @@ def test_bundled_dataset_audit_and_cli() -> None:
         res = audit_yolo_dataset(ds)
         assert res["error_count"] == 0
     assert cli_main(["bench", "-n", "100"]) == 0
+
+
+def test_alert_store_lifecycle_and_safe_exports(tmp_path: Path) -> None:
+    db = tmp_path / "alerts.sqlite3"
+    store = AlertStore(db)
+    a1 = store.record_alert(camera_id="cam-north", level="CRITICAL", reason="疑似倒地/跌倒", torso_angle=82.5)
+    a2 = store.record_alert(camera_id="=SUM(1,2)", level="WARNING", reason="未佩戴安全帽", torso_angle=12.0)
+
+    assert store.summary()["total"] == 2
+    assert store.summary()["unacknowledged"] == 2
+    assert store.acknowledge(a1, "safety-lead", "现场已核查") is True
+    assert store.summary()["unacknowledged"] == 1
+    assert len(store.list_alerts(level="CRITICAL", acknowledged=True)) == 1
+
+    csv_path = tmp_path / "report.csv"
+    csv_text = store.export_csv(csv_path)
+    assert "'=SUM(1,2)" in csv_text
+    assert csv_path.is_file()
+
+    md_path = tmp_path / "report.md"
+    md_text = store.export_markdown_report(md_path)
+    assert "智慧工地安全告警巡检报告" in md_text and "safety-lead" in md_text
+    assert a2 > a1
+
+
+def test_cli_inspect_poses_and_report_alerts(tmp_path: Path) -> None:
+    payload = [
+        {"camera_id": "cam-01", "image_height": 720, "detections": ["helmet"], "poses": [_synthetic_pose("upright").tolist()]},
+        {"camera_id": "cam-02", "image_height": 720, "detections": ["head"], "poses": [_synthetic_pose("fallen").tolist()]},
+    ]
+    in_json = tmp_path / "batch.json"
+    in_json.write_text(json.dumps(payload), encoding="utf-8")
+    db = tmp_path / "cli_alerts.sqlite3"
+    out_md = tmp_path / "shift.md"
+
+    res = inspect_pose_batch(in_json, db)
+    assert res["frames"] == 2
+    assert res["alerts_persisted"] == 1
+    assert res["results"][1]["level"] == "CRITICAL"
+
+    assert cli_main(["report-alerts", "--db", str(db), "--format", "md", "--out", str(out_md)]) == 0
+    assert "cam-02" in out_md.read_text(encoding="utf-8")

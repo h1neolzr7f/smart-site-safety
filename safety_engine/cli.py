@@ -1,4 +1,4 @@
-"""Headless CLI for smart-site-safety dataset auditing and pose-rule benchmarking."""
+"""Headless CLI for smart-site-safety dataset auditing, batch pose inspection, alert reporting & benchmarking."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .rules import audit_yolo_dataset, check_dangerous_pose
+from .alerts import AlertStore
+from .rules import audit_yolo_dataset, check_dangerous_pose, summarize_frame_risk
 
 
 def _synthetic_pose(mode: str) -> np.ndarray:
@@ -45,13 +46,62 @@ def run_benchmark(iterations: int = 20000) -> dict:
     }
 
 
+def inspect_pose_batch(input_json: Path, db_path: Path | None = None) -> dict:
+    """Evaluate a JSON list of frame pose/helmet payloads and optionally persist alerts to SQLite."""
+    frames = json.loads(input_json.read_text(encoding="utf-8"))
+    store = AlertStore(db_path) if db_path else None
+    results = []
+    persisted = 0
+    for idx, frame in enumerate(frames):
+        cam = str(frame.get("camera_id", "cam-01"))
+        img_h = int(frame.get("image_height", 720))
+        helmets = list(frame.get("detections", []))
+        pose_labels: list[str] = []
+        max_angle = 0.0
+        for kp in frame.get("poses", []):
+            arr = np.asarray(kp, dtype=np.float32)
+            _flag, lbl, ang = check_dangerous_pose(arr, img_h, 38.0, 58.0, 1.15)
+            pose_labels.append(lbl)
+            max_angle = max(max_angle, float(ang))
+        summary = summarize_frame_risk(helmets, pose_labels)
+        if store is not None and summary.level != "NORMAL":
+            reason = ", ".join(p for p in pose_labels if p != "正常姿态") or "未佩戴安全帽"
+            store.record_alert(
+                camera_id=cam,
+                level=summary.level,
+                reason=reason,
+                torso_angle=max_angle,
+                details={"frame_index": idx, "detections": helmets, "poses": pose_labels},
+            )
+            persisted += 1
+        results.append({
+            "frame_index": idx,
+            "camera_id": cam,
+            "level": summary.level,
+            "max_angle": round(max_angle, 1),
+            "pose_labels": pose_labels,
+        })
+    return {"frames": len(frames), "alerts_persisted": persisted, "results": results}
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m safety_engine.cli", description="智慧工地安全规则引擎 CLI")
+    ap = argparse.ArgumentParser(prog="python -m safety_engine.cli", description="智慧工地安全规则引擎与告警 CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
+
     p_aud = sub.add_parser("audit-dataset", help="校验 YOLO 数据集标注格式与坐标范围")
     p_aud.add_argument("--root", type=Path, default=Path("data/HelmetHead"))
+
     p_b = sub.add_parser("bench", help="运行 17 关键点姿态风险判定规则微基准")
     p_b.add_argument("-n", "--iterations", type=int, default=20000)
+
+    p_ins = sub.add_parser("inspect-poses", help="批量离线评估关键点 JSON 并持久化告警到 SQLite")
+    p_ins.add_argument("input_json", type=Path)
+    p_ins.add_argument("--db", type=Path, default=None)
+
+    p_rep = sub.add_parser("report-alerts", help="导出持久化安全告警报告 (json/csv/md)")
+    p_rep.add_argument("--db", type=Path, required=True)
+    p_rep.add_argument("--format", choices=["json", "csv", "md"], default="md")
+    p_rep.add_argument("--out", type=Path, default=None)
 
     args = ap.parse_args(argv)
     if args.cmd == "audit-dataset":
@@ -60,6 +110,24 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["error_count"] == 0 else 1
     if args.cmd == "bench":
         print(json.dumps(run_benchmark(args.iterations), indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "inspect-poses":
+        res = inspect_pose_batch(args.input_json, args.db)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "report-alerts":
+        store = AlertStore(args.db)
+        if args.format == "csv":
+            out = store.export_csv(args.out)
+        elif args.format == "md":
+            out = store.export_markdown_report(args.out)
+        else:
+            out = json.dumps({"summary": store.summary(), "alerts": store.list_alerts()}, indent=2, ensure_ascii=False)
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(out, encoding="utf-8")
+        if not args.out:
+            print(out)
         return 0
     return 2
 
